@@ -1,0 +1,29 @@
+conda run -p "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\gprMax_env" python -m gprMax "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\user_models\vivaldi_v3_phase_2\vivaldi_v3_phase2_case7_water_debye_dl_0p5mm.in"
+
+conda run --no-capture-output -p "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\gprMax_env" python -m gprMax "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\user_models\vivaldi_v3_phase_2\vivaldi_v3_phase2_case7_water_debye_dl_0p5mm.in"
+
+
+conda run -p "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\gprMax_env" python "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\user_models\vivaldi_v3_phase_2\plot_vivaldi_v3_final_params.py"
+
+
+
+conda run -p "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\gprMax_env" python -m gprMax "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\user_models\vivaldi_v3_phase_2\vivaldi_v3_final_pattern.in"
+
+
+conda run -p "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\gprMax_env" python "D:\DrFarooqui\Upwork\Edvard_Gadderus\Python\gprMax5\user_models\vivaldi_v3_phase_2\plot_vivaldi_v3_final_pattern.py"
+
+import os
+!git clone https://github.com/gprMax/gprMax.git
+os.chdir('/kaggle/working/gprMax')
+!conda env update -f conda_env.yml
+!python setup.py build
+!python setup.py install
+!pip install terminaltables
+os.chdir('/kaggle/working/gprMax')
+!python -m gprMax user_models/cylinder_Ascan_2D.in
+import os
+os.makedirs('/kaggle/working/gprMax/user_models/my_models/vivaldi_v3_phase_4', exist_ok=True)
+
+%%writefile /kaggle/working/gprMax/user_models/my_models/vivaldi_v3_phase_3/vivaldi_v3_phase4_bscan_1To10.in
+
+!python -m gprMax /kaggle/working/gprMax/user_models/my_models/vivaldi_v3_phase_4/vivaldi_v3_phase4_bscan_1To10.in

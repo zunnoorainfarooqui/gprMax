@@ -1,0 +1,221 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase4_bscan'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# PHASE 4 - Buried Target Detectability (B-scan).
+#
+# Goal: confirm the array can detect a buried target at realistic depth,
+# using the same B-scan methodology as the original vivaldi_v2_bscan_pec/pvc
+# work (Tx-Rx pair scanned together along Y). Unlike that earlier work, the
+# target here is a LOCALIZED disc (see below), not a domain-spanning rod, so
+# the resulting hyperbola is a genuine point-target response.
+#
+# ANTENNA: reuses build_H from vivaldi_v3_phase3_dualpol_array.in verbatim
+# (the "H" co-pol element: 36x60cm board, tuned feed pad_size=19mm,
+# feed_offset=8mm, k_inner=3.0, chamfer=10mm). Only the H-pair (co-pol
+# channel) is used here, NOT the full 4-element dual-pol array - a B-scan is
+# fundamentally a 2-antenna (Tx/Rx) measurement, and scanning the full
+# ~87M-cell 4-element array across 15 positions x up to 4 scenarios would be
+# computationally infeasible (each dual-pol array position alone is already
+# bigger than this whole B-scan domain). This mirrors the original project's
+# established B-scan pattern (single Tx/Rx pair), just with the vivaldi_v3
+# antenna design substituted in. H-elements are thin in Y (1 cell) and wide
+# in X, so separating Tx/Rx along Y for the scan does NOT hit the 46cm
+# aperture-pitch collision that drove Phase 3's side-by-side (along-X)
+# layout - this is a different, unconstrained spacing axis.
+#
+# TARGET: simplified landmine model, per the reference design
+# (thingiverse.com/thing:2805653) - NOT the exact CAD, just a simple disc/
+# puck approximation: 56mm diameter x 40mm height (mine_radius=0.028,
+# mine_height=0.040), buried flat-face-up (axis VERTICAL/Z, matching how a
+# real disc-shaped mine sits in the ground) - a LOCALIZED target, not a
+# domain-spanning rod like the earlier vivaldi_v2_bscan_pec/pvc work. Two
+# case materials, matching the existing PEC/PVC scenario split: PEC (metal
+# case) for targets 1-2, PVC (eps_r=3, sigma=1e-4, plastic case) for target 3.
+# Centred in X under the scan line (x_target = domain_x/2).
+#
+# DEPTH ASSUMPTION: "nominal" reuses the established 28cm soil-to-cylinder-
+# top depth; "deep" is a second, more challenging 50cm depth to test
+# detectability at range - flag for correction if a specific depth spec
+# exists.
+#
+# SCENARIOS (current_model_run, -n 46), matching the phase-4 table exactly:
+#   run 1:        background - no cylinder, soil only (1 run; a uniform,
+#                 no-target background trace is depth-independent, so this
+#                 single run is valid background for ALL target scenarios
+#                 below, nominal or deep)
+#   runs 2-16:    target 1 - PEC-case mine, nominal depth (28cm), 15 scan
+#                 positions (+/-35cm range, 5cm step - same as the original
+#                 vivaldi_v2_bscan_pec/pvc convention)
+#   runs 17-31:   target 2 - PEC-case mine, DEEP depth (50cm), 15 positions
+#   runs 32-46:   target 3 - PVC-case mine, nominal depth (28cm), 15 positions
+#
+# COMPUTE COST WARNING: each position's domain is ~250 x 600 x ~495 cells
+# (~74M cells at dl=2mm) - substantially bigger than the original small
+# (14x25cm) antenna's B-scan domain, because vivaldi_v3_final is much larger
+# (36x60cm) and needs a correspondingly bigger domain even for a single Tx/Rx
+# pair. The "~10min/position on GPU" figure from the earlier small-antenna
+# test does NOT directly extrapolate here - expect notably longer per
+# position. If runtime is the bottleneck, reduce n_positions (9 or 11
+# instead of 15) and/or drop target case 2 or 3 - both are called out as
+# optional in the phase-4 spec ("if required" / "if your target definition
+# includes multiple types").
+#
+# Same non-negotiable touching-feed constraint as every previous phase:
+# slot_w = dl, half-cell centreline shift, feed always inside the straight
+# touching slotline section (asserted below).
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+# --- vivaldi_v3_final antenna parameters (unchanged from every prior phase) -
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl    # true 1-cell touching gap - fixed, never varied
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    """Shift an arbitrary target coordinate to the nearest HALF-cell grid
+    point - the vivaldi_v2/v3 touching-feed fix."""
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+
+# --- B-scan parameters --------------------------------------------------
+tx_rx_sep = 0.315        # Tx-Rx separation along Y (established convention)
+scan_range = 0.35        # +/-35cm
+n_positions = 15         # reduce to 9-11 here if runtime is the bottleneck
+
+# --- Target parameters (simplified landmine disc) ---------------------------
+mine_radius = 0.028            # 56mm diameter
+mine_height = 0.040            # 40mm height
+depth_nominal = 0.28           # soil-to-mine-top, established convention
+depth_deep = 0.50              # second, more challenging depth
+
+# --- Scenario table (current_model_run indexes into this) ------------------
+scan_offsets = list(np.linspace(-scan_range, scan_range, n_positions))
+
+scenarios = [dict(name='background', cyl_material=None, depth=depth_nominal, scan_offset=0.0)]
+for off in scan_offsets:
+    scenarios.append(dict(name='target1_pec_nominal', cyl_material=pec, depth=depth_nominal, scan_offset=off))
+for off in scan_offsets:
+    scenarios.append(dict(name='target2_pec_deep', cyl_material=pec, depth=depth_deep, scan_offset=off))
+for off in scan_offsets:
+    scenarios.append(dict(name='target3_pvc_nominal', cyl_material='pvc', depth=depth_nominal, scan_offset=off))
+
+sc = scenarios[current_model_run - 1]
+
+# --- Domain, sized for this scenario's depth --------------------------------
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+pml = pml_cells * dl
+
+domain_x = round((board_w + 2 * pad_xy) / dl) * dl
+domain_y = round((tx_rx_sep + 2 * scan_range + 2 * pad_xy) / dl) * dl
+
+gap_tip_to_soil = 0.01
+soil_below_buffer = 0.02
+
+domain_z = round((pml + board_l + gap_tip_to_soil + sc['depth']
+                   + mine_height + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+y_c = domain_y / 2   # fixed scan-centre / cylinder Y-position
+tx_y = rnd(y_c - tx_rx_sep / 2 + sc['scan_offset'])
+rx_y = rnd(y_c + tx_rx_sep / 2 + sc['scan_offset'])
+
+# --- H-polarised element builder (verbatim from vivaldi_v3_phase3_dualpol_array.in) -
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+x_c_element = pad_xy + bw2   # single shared X-position for both Tx and Rx (H-elements only vary in Y)
+
+z_feed = domain_z - pml
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+z_mine_top = rnd(z_surface - sc['depth'])
+z_mine_bottom = rnd(z_mine_top - mine_height)
+
+x_target = rnd(domain_x / 2)   # mine centred in X under the scan line
+
+# --- Materials and soil half-space ------------------------------------------
+print('#material: 6 0.01 1 0 soil')          # moist/loamy soil - project baseline
+if sc['cyl_material'] == 'pvc':
+    print('#material: 3 1e-4 1 0 pvc')       # PVC/plastic case - project baseline assumption
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+# --- Buried landmine disc (target): vertical axis (Z), flat face up --------
+if sc['cyl_material'] is not None:
+    cylinder(x_target, y_c, z_mine_bottom, x_target, y_c, z_mine_top, mine_radius, sc['cyl_material'])
+
+# --- Tx / Rx antennas (H co-pol pair only) -----------------------------------
+tx_feed = build_H(x_c_element, tx_y, z_feed)
+rx_feed = build_H(x_c_element, rx_y, z_feed)
+
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#voltage_source: {} {:g} {:g} {:g} 50 mypulse'.format(tx_feed[3], tx_feed[0], tx_feed[1], tx_feed[2]))  # GPU-compatible (transmission_line is not); #rx below is the actual B-scan measurement
+print('#rx: {:g} {:g} {:g}'.format(rx_feed[0], rx_feed[1], rx_feed[2]))
+
+# --- Geometry view for ParaView (first run only) -----------------------------
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

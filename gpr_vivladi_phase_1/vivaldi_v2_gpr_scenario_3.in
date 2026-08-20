@@ -1,0 +1,137 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v2_gpr_scenario_3'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# Same as vivaldi_v2_gpr_scenario_1 (28cm depth) but the buried cylinder is
+# PVC/plastic (a low-contrast dielectric) instead of PEC. Same geometry,
+# domain, and position as the PEC and background scenarios so all three
+# traces are directly comparable.
+#
+# PVC material assumed: eps_r=3, near-zero loss (sigma=1e-4 S/m), mu_r=1 -
+# a typical value for rigid PVC pipe. FLAG THIS ASSUMPTION - if you have a
+# specific PVC/plastic spec in mind, tell me and I'll update it.
+#
+# Expect a MUCH weaker reflection than the PEC case: PVC's impedance
+# contrast with the soil (eps_r=6) is far smaller than a perfect conductor's,
+# so this is the physically expected outcome, not a bug.
+#
+# Resolution: 4mm (matches vivaldi_v2_gpr_scenario_2 and the upcoming
+# B-scans - see that file's header for the consistency rationale).
+# ---------------------------------------------------------------------------
+
+dl = 0.004
+
+# --- vivaldi_v2 antenna parameters (14 x 25 cm, tightened feed) -------------
+board_w     = 0.14
+board_l     = 0.25
+head_len    = 0.024
+chamfer     = 0.010
+pad_size    = 0.008
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 5.0
+slot_w      = dl
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+# --- Domain layout -----------------------------------------------------------
+domain_x = 1.20
+domain_y = 0.94
+
+pml_cells = 10
+pml = pml_cells * dl
+gap_tip_to_soil = 0.01
+soil_to_cyl_top = 0.28
+cyl_radius = 0.02
+soil_below_buffer = 0.02
+
+domain_z = round((pml + board_l + gap_tip_to_soil + soil_to_cyl_top
+                   + 2 * cyl_radius + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+x_c = (round(domain_x / (2 * dl) - 0.5) + 0.5) * dl
+y_c = domain_y / 2
+tx_rx_sep = 0.315
+tx_y = y_c - tx_rx_sep / 2
+rx_y = y_c + tx_rx_sep / 2
+
+bw2 = board_w / 2
+
+def build_vivaldi_v2(y_ant, z_top):
+    ys, yf = y_ant, y_ant + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_ant, z_top,
+              rnd(x_c - bw2 + chamfer), y_ant, z_top,
+              rnd(x_c - bw2), y_ant, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_ant, z_top,
+              rnd(x_c + bw2 - chamfer), y_ant, z_top,
+              rnd(x_c + bw2), y_ant, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    outer_hw_const = bw2
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        outer_hw = outer_hw_const
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if outer_hw > inner_hw + dl:
+            box(rnd(x_c - outer_hw), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + outer_hw), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - 0.01)
+    return (x_c, y_ant, feed_z)
+
+z_feed = domain_z - pml
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+z_cyl_top = rnd(z_surface - soil_to_cyl_top)
+z_cyl_center = rnd(z_cyl_top - cyl_radius)
+
+# --- Materials and soil half-space ------------------------------------------
+print('#material: 6 0.01 1 0 soil')
+print('#material: 3 1e-4 1 0 pvc')
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+# --- Buried PVC cylinder, axis along X, spanning the full length -----------
+cylinder(0, y_c, z_cyl_center, domain_x, y_c, z_cyl_center, cyl_radius, 'pvc')
+
+# --- Tx / Rx antennas --------------------------------------------------------
+tx_feed = build_vivaldi_v2(tx_y, z_feed)
+rx_feed = build_vivaldi_v2(rx_y, z_feed)
+
+print('#waveform: gaussian 1 1.5e9 mypulse')
+print('#transmission_line: x {:g} {:g} {:g} 50 mypulse'.format(*tx_feed))
+print('#rx: {:g} {:g} {:g}'.format(*rx_feed))
+
+# --- Geometry view for ParaView ----------------------------------------------
+geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

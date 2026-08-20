@@ -1,0 +1,120 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_resonance_tuning_r5'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# ROUND 5: attack the remaining narrow-band problem found in Round 4.
+# pad_size=19mm on the 36x60cm board (board_w=0.36, board_l=0.60, k_inner=3,
+# feed_offset=0.012) gave the best result so far: 80% of 0.6-6GHz below
+# -10dB, worst case -5.08dB. Below ~4.3GHz the match is excellent (dips to
+# -20 to -35dB); the ONLY remaining problem is a hump around 4.3-5.5GHz that
+# appears (with minor shifts) at every pad_size tested in Round 4 - meaning
+# it's controlled by some OTHER geometric feature, not pad_size. This round
+# varies board_w, chamfer, and feed_offset around the pad19 design to try to
+# push that hump down.
+#
+# Also: excitation frequency raised from 1.5GHz to 1.8GHz to extend the
+# waveform's usable spectral content past 6GHz (Round 1-4 were only reliably
+# valid to ~5.6GHz) - needed to properly validate the top of the target band.
+#
+# Same non-negotiable touching-feed constraint as all previous rounds.
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+pad_size = 0.019
+k_inner = 3.0
+board_l = 0.60
+
+combos = [
+    dict(board_w=0.36, chamfer=0.010, feed_offset=0.012),  # repeat R4 best (control, with wider excitation)
+    dict(board_w=0.32, chamfer=0.010, feed_offset=0.012),
+    dict(board_w=0.40, chamfer=0.010, feed_offset=0.012),
+    dict(board_w=0.36, chamfer=0.005, feed_offset=0.012),
+    dict(board_w=0.36, chamfer=0.018, feed_offset=0.012),
+    dict(board_w=0.36, chamfer=0.010, feed_offset=0.009),
+]
+c = combos[current_model_run - 1]
+board_w     = c['board_w']
+chamfer     = c['chamfer']
+feed_offset = c['feed_offset']
+
+pad_gap = 0.003
+head_len = round((feed_offset + pad_gap + pad_size + 0.003) / dl) * dl
+edge_margin = 0.004
+slot_w      = dl    # true 1-cell touching gap - fixed, never swept
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+# --- Fixed domain sized for the largest candidate in the sweep -------------
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+domain_x = round((0.40 + 2 * pad_xy) / dl) * dl
+domain_y = round((0.60 + 2 * pad_xy) / dl) * dl
+domain_z = round(0.10 / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+x_c = (round(domain_x / (2 * dl) - 0.5) + 0.5) * dl
+y_top = rnd(domain_y - pad_xy)
+y_bot = rnd(y_top - board_l)
+z0 = domain_z / 2
+z1 = z0 + dl
+
+bw2 = board_w / 2
+
+# --- Solid head (feed end) --------------------------------------------------
+box(rnd(x_c - bw2), y_top - head_len, z0, rnd(x_c + bw2), y_top, z1, pec)
+
+triangle(rnd(x_c - bw2), y_top, z0,
+          rnd(x_c - bw2 + chamfer), y_top, z0,
+          rnd(x_c - bw2), y_top - rnd(chamfer), z0, 0, fs)
+triangle(rnd(x_c + bw2), y_top, z0,
+          rnd(x_c + bw2 - chamfer), y_top, z0,
+          rnd(x_c + bw2), y_top - rnd(chamfer), z0, 0, fs)
+
+pad_hw = pad_size / 2
+pad_y1 = rnd(y_top - pad_gap)
+pad_y0 = rnd(pad_y1 - pad_size)
+box(rnd(x_c - pad_hw), pad_y0, z0, rnd(x_c + pad_hw), pad_y1, z1, fs)
+
+slot_hw = slot_w / 2
+y_slot_top = rnd(y_top - head_len)
+box(rnd(x_c - slot_hw), y_slot_top, z0, rnd(x_c + slot_hw), pad_y0, z1, fs)
+
+taper_len = y_slot_top - y_bot
+n_rows = int(taper_len / dl)
+outer_hw_const = bw2
+inner_hw_max = bw2 - edge_margin
+
+for i in range(n_rows):
+    y0 = y_slot_top - (i + 1) * dl
+    y1 = y0 + dl
+    s = (i * dl) / taper_len
+    outer_hw = outer_hw_const
+    inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+    if outer_hw > inner_hw + dl:
+        box(rnd(x_c - outer_hw), y0, z0, rnd(x_c - inner_hw), y1, z1, pec)
+        box(rnd(x_c + inner_hw), y0, z0, rnd(x_c + outer_hw), y1, z1, pec)
+
+feed_y = rnd(pad_y0 - feed_offset)
+assert feed_y > y_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#transmission_line: x {:g} {:g} {:g} 50 mypulse'.format(x_c, feed_y, z0))
+
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

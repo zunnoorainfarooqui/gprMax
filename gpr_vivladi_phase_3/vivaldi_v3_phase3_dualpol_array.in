@@ -1,0 +1,243 @@
+##%%writefile /kaggle/working/gprMax/user_models/my_models/vivaldi_v3_phase_3/vivaldi_v3_phase3_dualpol_array.in
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase3_dualpol_array'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# PHASE 3 - Dual-polarization TX/RX array over a lossy medium, per the
+# provided layout diagram ("Top view - all four UWB-2 elements on one
+# frame"):
+#
+#   Front row (H, co-pol pair):  TX-H ---- ~10cm aperture gap ---- RX-H
+#   Back row  (V, cross-pol pair, rotated 90 deg): TX-V -- same gap -- RX-V
+#   Row spacing (front row to back row): >=25cm
+#
+# This is a genuine 2D physical layout (NOT the compact "stacked pages"
+# array from vivaldi_v3_phase3_array.in) - TX-H/RX-H sit side by side with a
+# realistic 10cm EDGE-TO-EDGE gap between their 36cm-wide boards (so their
+# centre-to-centre pitch is board_w + gap = 46cm, not 10cm - a 36cm-wide
+# board physically cannot share a 10cm centre pitch with its neighbour).
+# TX-V/RX-V are the same antenna, physically ROTATED 90 degrees about the
+# boresight (Z) axis: their board width now runs along Y instead of X, feed
+# polarised 'y' instead of 'x', while boresight (Z, into the medium) and
+# board_l are unchanged by the rotation - a true 90-degree in-plane rotation
+# of the vivaldi_v3_final CAD, not just a different field readout.
+#
+# CO-POL / CROSS-POL: since TX-H/RX-H/TX-V/RX-V are real antenna elements
+# (not field probes), the co-pol/cross-pol readout comes for free from each
+# element's own #transmission_line port: when TX-H is driven, RX-H's
+# coupled response is the CO-POL (HH) channel and RX-V's is the CROSS-POL
+# (VH) channel; when TX-V is driven, RX-V is co-pol (VV) and RX-H is
+# cross-pol (HV).
+#
+# Run selection via current_model_run (-n 4): 2 materials x which TX drives.
+#   1: primary material (moist soil, project baseline), TX-H driven
+#   2: primary material, TX-V driven
+#   3: secondary material (dry sand), TX-H driven
+#   4: secondary material, TX-V driven
+# Non-driving ports (the other TX, and both RX) get a zero-amplitude
+# waveform - proper 50 ohm terminations that still record coupled response.
+#
+# Domain is substantially larger than the compact stacked array (needed to
+# physically fit 2 side-by-side 36cm boards with realistic clearance, plus
+# a rotated back row) - roughly 0.96 x 0.75 x 0.97m, ~87M cells at dl=2mm.
+# Not run here - geometry only, per request.
+#
+# Same non-negotiable touching-feed constraint as every previous phase:
+# slot_w = dl, and EVERY element's own width-axis centreline (x_c for H
+# elements, y_c for V elements) is independently half-cell-shifted so its
+# feed is always a true 1-cell (0mm) gap touching both its own antenna arms.
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+# --- vivaldi_v3_final antenna parameters (per element, unchanged) ----------
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl    # true 1-cell touching gap - fixed, never varied
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    """Shift an arbitrary target coordinate to the nearest HALF-cell grid
+    point - the vivaldi_v2/v3 touching-feed fix: applied independently to
+    each element's own width-axis centreline so its feed slot (slot_w=dl)
+    always lands as a true 1-cell gap, PEC immediately on both sides."""
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+gap_aperture = 0.10   # H-row: edge-to-edge aperture gap between TX-H and RX-H
+row_gap = 0.25        # clear gap between the H-row line and the V-row's near edge
+
+# --- Array element target positions (pre half-cell-shift) ------------------
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+
+x_TXH_target = pad_xy + bw2
+x_RXH_target = x_TXH_target + board_w + gap_aperture
+
+y_H = rnd(pad_xy)                      # H-row thin-axis (Y) position
+y_V_target = y_H + bw2 + row_gap       # V-row width-axis (Y) centre target
+
+x_TXV = rnd(x_TXH_target)              # V-row thin-axis (X) positions, aligned
+x_RXV = rnd(x_RXH_target)              # under TX-H / RX-H respectively
+
+# --- Domain, sized to clear the widest extent in each direction ------------
+domain_x = round((x_RXH_target + bw2 + pad_xy) / dl) * dl
+domain_y = round((y_V_target + bw2 + pad_xy) / dl) * dl
+
+pml = pml_cells * dl
+gap_tip_to_soil = 0.01
+soil_depth = 0.30
+soil_below_buffer = 0.02
+
+domain_z = round((pml + board_l + gap_tip_to_soil + soil_depth
+                   + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+# --- H-polarised element builder (board width along X, thin along Y) -------
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+# --- V-polarised element builder: 90deg-rotated (board width along Y, thin
+# along X) - mirror image of build_H with X and Y roles swapped ------------
+def build_V(x_pos, y_target, z_top):
+    y_c = half_shift(y_target)
+    xs, xf = x_pos, x_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(xs, rnd(y_c - bw2), z_slot_top, xf, rnd(y_c + bw2), z_top, pec)
+
+    triangle(x_pos, rnd(y_c - bw2), z_top,
+              x_pos, rnd(y_c - bw2 + chamfer), z_top,
+              x_pos, rnd(y_c - bw2), z_top - rnd(chamfer), 0, fs)
+    triangle(x_pos, rnd(y_c + bw2), z_top,
+              x_pos, rnd(y_c + bw2 - chamfer), z_top,
+              x_pos, rnd(y_c + bw2), z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(xs, rnd(y_c - pad_hw), pad_z0, xf, rnd(y_c + pad_hw), pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(xs, rnd(y_c - slot_hw), z_slot_top, xf, rnd(y_c + slot_hw), pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(xs, rnd(y_c - bw2), z0_, xf, rnd(y_c - inner_hw), z1_, pec)
+            box(xs, rnd(y_c + inner_hw), z0_, xf, rnd(y_c + bw2), z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (xs, y_c, feed_z, 'y')
+
+z_feed = domain_z - pml
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+
+# --- Run selection: material + which TX drives ------------------------------
+combos = [
+    dict(material='primary',   tx='H'),
+    dict(material='primary',   tx='V'),
+    dict(material='secondary', tx='H'),
+    dict(material='secondary', tx='V'),
+]
+c = combos[current_model_run - 1]
+
+if c['material'] == 'primary':
+    eps_r, sigma = 6, 0.01       # moist/loamy soil - project baseline (matches Phase 2 case2)
+else:
+    eps_r, sigma = 3, 0.0001     # dry sand (matches Phase 2 case1)
+
+# --- Lossy half-space --------------------------------------------------------
+print('#material: {:g} {:g} 1 0 medium'.format(eps_r, sigma))
+box(0, 0, 0, domain_x, domain_y, z_surface, 'medium')
+
+# --- Build all 4 elements -----------------------------------------------------
+tx_h = build_H(x_TXH_target, y_H, z_feed)
+rx_h = build_H(x_RXH_target, y_H, z_feed)
+tx_v = build_V(x_TXV, y_V_target, z_feed)
+rx_v = build_V(x_RXV, y_V_target, z_feed)
+
+# --- Feeds: active TX gets 'mypulse', everything else 'nopulse' (passive
+# 50 ohm termination, still recording coupled response) ---------------------
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#waveform: gaussian 0 1.8e9 nopulse')
+
+elements = dict(H_tx=tx_h, H_rx=rx_h, V_tx=tx_v, V_rx=rx_v)
+for name, (fx, fy, fz, pol) in elements.items():
+    is_active_tx = (name == 'H_tx' and c['tx'] == 'H') or (name == 'V_tx' and c['tx'] == 'V')
+    wf = 'mypulse' if is_active_tx else 'nopulse'
+    print('#transmission_line: {} {:g} {:g} {:g} 50 {}'.format(pol, fx, fy, fz, wf))
+
+# --- Geometry view for ParaView (first run only) -----------------------------
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:
