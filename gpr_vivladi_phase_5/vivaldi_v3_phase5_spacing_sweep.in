@@ -1,0 +1,213 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase5_spacing_sweep'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# PHASE 5 - Element Spacing / Mutual Coupling Sweep (adjacent-only, cheap
+# sweep - the recommended starting point per the phase-5 spec, before
+# committing to a full 4-element S-matrix).
+#
+# ORIENTATION (corrected - see ant_spacing.pdf reference): elements are
+# THIN (1-cell) sheets in the X-Z plane, stacked side by side along Y - the
+# SAME "stacked pages" topology used throughout Phase 1/2/4 (Tx/Rx separated
+# along Y) and my original (pre-diagram) vivaldi_v3_phase3_array.in. Because
+# each element only occupies 1 cell in Y regardless of its 36cm board width
+# (which runs along X, fixed/shared for every element), there is NO physical
+# lower bound on spacing from the board size - elements can be packed far
+# closer than 36cm without colliding. An earlier version of this file
+# mistakenly reused vivaldi_v3_phase3_dualpol_array.in's side-by-side-along-X
+# convention (correct for THAT file, where two 36cm boards genuinely sit
+# edge to edge), which wrongly bounded spacing below by board_w and produced
+# an overly pessimistic "no spacing avoids grating lobes anywhere in-band"
+# conclusion. That conclusion no longer holds once spacing isn't board-size-
+# limited - see below.
+#
+# SPACING VALUES: physical distances (not wavelength-normalised - lambda
+# spans a 10:1 range over 0.6-6GHz, so no single "design frequency" applies).
+# Chosen to span meaningfully different grating-lobe regimes now that tight
+# spacing is achievable:
+#   spacing=0.05m: f_grating=3.00GHz -> grating-lobe-free for 0.6-3.0GHz (HALF the band)
+#   spacing=0.10m: f_grating=1.50GHz -> grating-lobe-free for 0.6-1.5GHz
+#   spacing=0.15m: f_grating=1.00GHz -> grating-lobe-free for 0.6-1.0GHz
+#   spacing=0.25m: f_grating=0.60GHz -> grating-lobe-free only at the band floor
+#   spacing=0.46m: f_grating=0.33GHz -> grating lobes across the entire band
+#                  (= Phase 3's exact spacing, kept for direct comparison)
+# f_grating = c/(2*spacing): the frequency ABOVE WHICH grating lobes appear.
+#
+# METHOD: 2-element adjacent-only S21-type sweep (5 runs, current_model_run
+# 1-5, one physical spacing each). Both elements are the H-polarised
+# vivaldi_v3_final design (build_H), sharing the SAME X centreline (fixed
+# board footprint) and placed at different Y positions (spacing apart) -
+# over the same lossy half-space used throughout (moist soil, project
+# baseline).
+#
+# GPU-COMPATIBLE PORT MODEL (voltage_source + rx, not transmission_line):
+# element 1 is driven (#voltage_source, resistance 50, 'mypulse'); element 2
+# is passively terminated (#voltage_source, resistance 50, 'nopulse' = zero
+# amplitude), which presents the same 50-ohm load transmission_line's
+# passive port did. Because voltage_source does not self-record Vinc/Vtotal
+# the way transmission_line does, an explicit #rx is placed at element 2's
+# exact feed cell to capture Ex(t) there; Vtotal_coupled(t) = Ex(t)*dl
+# mirrors transmission_line's own V=E*dl convention. Vinc1 is NOT recorded
+# either, but it is a fixed constant (same source amplitude/resistance every
+# run), so the coupled-voltage spectra are directly comparable across the
+# sweep without needing to divide it out - exactly what this sweep needs.
+# VALIDATED (vivaldi_v3_phase5_voltage_source_validation.in, spacing=0.10m,
+# compact test domain): voltage_source+rx reproduces transmission_line's
+# coupled waveform shape/timing almost exactly (corr=0.986; once peak-
+# normalized the two traces overlay with no sign flip needed - see
+# phase5_voltage_source_validation.png). The one systematic difference is a
+# clean 2x amplitude scale-down vs transmission_line (0.4997 ratio, not
+# noise - a port-model convention difference). Since every run in this
+# sweep uses the identical driving source, that factor is a constant
+# multiplier across the whole sweep and does not affect relative
+# comparisons between spacings - only an absolute cross-comparison against
+# Phase 3/4's transmission_line-based numbers would need a x2 correction.
+#
+# Once this cheap sweep identifies the 1-2 best-performing spacings, a
+# follow-up 4-element full S-matrix file (5 spacings x 4 ports, or fewer if
+# only the best spacings are re-tested) can check whether non-adjacent
+# coupling (S31, S41) tells a different story - not built yet, per the
+# spec's own recommended phased approach.
+#
+# Same non-negotiable touching-feed constraint as every previous phase:
+# slot_w = dl, half-cell centreline shift, feed always inside the straight
+# touching slotline section (asserted below).
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+# --- vivaldi_v3_final antenna parameters (unchanged from every prior phase) -
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl    # true 1-cell touching gap - fixed, never varied
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    """Shift an arbitrary target coordinate to the nearest HALF-cell grid
+    point - the vivaldi_v2/v3 touching-feed fix."""
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+
+# --- Spacing sweep (physical centre-to-centre distance along Y, metres) ----
+spacings = [0.05, 0.10, 0.15, 0.25, 0.46]
+spacing = spacings[current_model_run - 1]
+
+# --- Domain, FIXED to match vivaldi_v3_phase4_bscan.in exactly (0.50 x 1.154
+# x 0.99m, 250x577x495 cells at dl=2mm) - same tx_rx_sep/scan_range-derived
+# domain_y formula as Phase 4, not resized per spacing. This is deliberately
+# oversized for the tighter spacings tested here (a fixed domain means most
+# of domain_y sits empty for the 5cm case), but keeps every Phase 5 run
+# directly comparable (same cell count, PML setup, iteration timing) to
+# Phase 4's runs, per explicit request.
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+pml = pml_cells * dl
+
+tx_rx_sep = 0.315   # reused only to reproduce Phase 4's domain_y formula exactly
+scan_range = 0.35   # reused only to reproduce Phase 4's domain_y formula exactly
+gap_tip_to_soil = 0.01
+depth_nominal = 0.28   # reused only to reproduce Phase 4's domain_z formula exactly
+mine_height = 0.04     # reused only to reproduce Phase 4's domain_z formula exactly
+soil_below_buffer = 0.02
+
+domain_x = round((board_w + 2 * pad_xy) / dl) * dl
+domain_y = round((tx_rx_sep + 2 * scan_range + 2 * pad_xy) / dl) * dl
+domain_z = round((pml + board_l + gap_tip_to_soil + depth_nominal
+                   + mine_height + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+x_target = pad_xy + bw2   # single shared X centreline for both elements
+y_mid = domain_y / 2      # element pair centred within the fixed domain
+y1 = rnd(y_mid - spacing / 2)
+y2 = rnd(y_mid + spacing / 2)
+
+# --- H-polarised element builder (verbatim from vivaldi_v3_phase3/4) -------
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+z_feed = domain_z - pml
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+
+# --- Lossy half-space (project baseline moist soil) --------------------------
+print('#material: 6 0.01 1 0 soil')
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+# --- Build both elements ------------------------------------------------------
+el1 = build_H(x_target, y1, z_feed)   # driven
+el2 = build_H(x_target, y2, z_feed)   # passive - its Vtotal is the S21-type coupled response
+
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#waveform: gaussian 0 1.8e9 nopulse')
+print('#voltage_source: {} {:g} {:g} {:g} 50 mypulse'.format(el1[3], el1[0], el1[1], el1[2]))
+print('#voltage_source: {} {:g} {:g} {:g} 50 nopulse'.format(el2[3], el2[0], el2[1], el2[2]))
+# el2 is a passive 50-ohm termination (zero-amplitude source); rx below at
+# its own feed cell is the actual coupled-response measurement (Vtotal_
+# coupled = Ex*dl), since voltage_source does not self-record like
+# transmission_line does.
+print('#rx: {:g} {:g} {:g}'.format(el2[0], el2[1], el2[2]))
+
+# --- Geometry view for ParaView (first run only) -----------------------------
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

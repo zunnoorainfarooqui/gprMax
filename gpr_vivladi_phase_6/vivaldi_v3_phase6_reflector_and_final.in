@@ -1,0 +1,233 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase6_reflector_and_final'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# PHASE 6b - Reflector Comparison + Final Combined/Enclosure Validation.
+#
+# Covers spec items 5-7:
+#   run 1 (=spec 5a): best absorber thickness alone, no reflector
+#   run 2 (=spec 5b/6): best absorber thickness + metal reflector behind it
+#   run 3 (=spec 7): best absorber + reflector + full enclosure walls
+#     (final combined configuration, feeding the enclosure spec)
+#
+# *** BEST_ABSORBER_THICKNESS BELOW IS A PLACEHOLDER ***
+# Set to the middle candidate (0.03m) pending vivaldi_v3_phase6_absorber_
+# sweep.in's actual results (runs 1-5 there: baseline + 0.01/0.02/0.03/0.05m).
+# Update this one line once that sweep's back-lobe (rx_back) peak/energy
+# numbers identify which thickness actually gives the best suppression-per-
+# cm-of-depth trade-off, then rerun this file.
+BEST_ABSORBER_THICKNESS = 0.03
+
+# Everything else (domain, Tx/Rx positions, z-reference stack, rx probe
+# positions) is copied VERBATIM from vivaldi_v3_phase6_absorber_sweep.in so
+# every run across both files - baseline through final - is directly
+# comparable. See that file's header for the full back-cavity budget
+# rationale and the domain-matching-to-Phase4/5 rationale.
+#
+# TWO-ELEMENT Tx/Rx pair (per explicit request), same as the companion
+# absorber-sweep file: Tx driven ('mypulse'), Rx passive ('nopulse') with
+# its own #rx at its own feed cell - Rx's received signal is the metric
+# most directly relevant to "internal reflections within the enclosure",
+# since any energy bouncing off the reflector/enclosure and re-coupling
+# into Rx shows up there.
+#
+# REFLECTOR PLACEMENT: flush against the back of the reserved cavity
+# (immediately in front of the enclosure wall slot), NOT flush against the
+# absorber - i.e. absorber sits between the antennas and an air gap, then
+# the reflector, matching the standard "absorber sheet in front of a fixed
+# metal backplate" construction. FIXED position regardless of absorber
+# thickness (same reasoning as the fixed z_feed - only cavity CONTENTS
+# vary). Spans the full domain_x/domain_y, so it sits behind both elements.
+#
+# ENCLOSURE (run 3 only): thin (1-cell) PEC walls on both X sides, both Y
+# sides (now wrapping BOTH Tx and Rx together in one shared housing, not
+# just a single element), and the back (+Z) wall already reserved by the
+# cavity budget - open only at -Z (the radiating aperture, facing soil),
+# matching a typical shielded GPR module housing that's open at the
+# ground-facing end. This is an ASSUMED generic enclosure model (PEC, 2cm
+# clearance from each antenna board) - not a validated spec; the actual
+# project enclosure spec should override this geometry if it differs
+# materially (see Phase 6 goal: "feeds directly into your enclosure spec").
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+# --- vivaldi_v3_final antenna parameters (unchanged from every prior phase) -
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+
+# --- Scenarios -----------------------------------------------------------
+# run 1: best absorber, no reflector, no enclosure
+# run 2: best absorber + reflector, no enclosure
+# run 3: best absorber + reflector + full enclosure walls (final)
+use_reflector = current_model_run >= 2
+use_enclosure = current_model_run >= 3
+absorber_thickness = BEST_ABSORBER_THICKNESS
+
+# --- Domain, FIXED to match Phase 4/5 exactly (IDENTICAL to
+# vivaldi_v3_phase6_absorber_sweep.in) --------------------------------------
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+pml = pml_cells * dl
+
+tx_rx_sep = 0.315
+scan_range = 0.35
+gap_tip_to_soil = 0.01
+depth_nominal = 0.28
+mine_height = 0.04
+soil_below_buffer = 0.02
+
+domain_x = round((board_w + 2 * pad_xy) / dl) * dl
+domain_y = round((tx_rx_sep + 2 * scan_range + 2 * pad_xy) / dl) * dl
+domain_z = round((pml + board_l + gap_tip_to_soil + depth_nominal
+                   + mine_height + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+back_standoff = 0.01
+max_absorber = 0.05
+reflector_thickness = dl
+back_margin = 0.02
+enclosure_wall_thickness = dl
+back_cavity_total = round((back_standoff + max_absorber + reflector_thickness
+                            + back_margin + enclosure_wall_thickness) / dl) * dl
+
+x_target = pad_xy + bw2
+y_mid = domain_y / 2
+y_tx = rnd(y_mid - tx_rx_sep / 2)
+y_rx = rnd(y_mid + tx_rx_sep / 2)
+
+# --- H-polarised element builder (verbatim from vivaldi_v3_phase3/4/5) -----
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+# --- Fixed z-reference stack (IDENTICAL to vivaldi_v3_phase6_absorber_sweep.in) -
+z_A = domain_z - pml
+z_wall_front = rnd(z_A - enclosure_wall_thickness)
+z_reflector_back = z_wall_front
+z_reflector_front = rnd(z_reflector_back - reflector_thickness)
+z_feed = rnd(z_A - back_cavity_total)
+z_absorber_front = rnd(z_feed + back_standoff)
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+
+# --- Lossy half-space --------------------------------------------------------
+print('#material: 6 0.01 1 0 soil')
+print('#material: 1.5 1.0 1 0 absorber')
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+# --- Tx/Rx pair ---------------------------------------------------------
+el_tx = build_H(x_target, y_tx, z_feed)
+el_rx = build_H(x_target, y_rx, z_feed)
+
+# --- Absorber (best thickness, every run in this file; spans full
+# domain_x/domain_y so it sits behind both Tx and Rx) ------------------------
+z_absorber_back = rnd(z_absorber_front + absorber_thickness)
+box(0, 0, z_absorber_front, domain_x, domain_y, z_absorber_back, 'absorber')
+
+# --- Reflector (runs 2-3) ----------------------------------------------------
+if use_reflector:
+    box(0, 0, z_reflector_front, domain_x, domain_y, z_reflector_back, pec)
+
+# --- Full enclosure walls (run 3 only): wraps BOTH elements in one shared
+# housing, open at -Z (soil-facing aperture) ---------------------------------
+if use_enclosure:
+    x_c = half_shift(x_target)
+    wall_clearance = 0.02
+    encl_x0 = rnd(x_c - bw2 - wall_clearance)
+    encl_x1 = rnd(x_c + bw2 + wall_clearance)
+    encl_y0 = rnd(min(y_tx, y_rx) - wall_clearance)
+    encl_y1 = rnd(max(y_tx, y_rx) + dl + wall_clearance)
+    encl_z0 = z_tip   # walls start right at the radiating aperture, open below
+    encl_z1 = z_A
+
+    box(encl_x0, encl_y0, encl_z0, rnd(encl_x0 + dl), encl_y1, encl_z1, pec)               # -X wall
+    box(rnd(encl_x1 - dl), encl_y0, encl_z0, encl_x1, encl_y1, encl_z1, pec)               # +X wall
+    box(encl_x0, encl_y0, encl_z0, encl_x1, rnd(encl_y0 + dl), encl_z1, pec)               # -Y wall
+    box(encl_x0, rnd(encl_y1 - dl), encl_z0, encl_x1, encl_y1, encl_z1, pec)               # +Y wall
+    box(0, 0, z_wall_front, domain_x, domain_y, z_A, pec)                                  # back (+Z) wall
+
+# --- Sources ------------------------------------------------------------------
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#waveform: gaussian 0 1.8e9 nopulse')
+print('#voltage_source: {} {:g} {:g} {:g} 50 mypulse'.format(el_tx[3], el_tx[0], el_tx[1], el_tx[2]))
+print('#voltage_source: {} {:g} {:g} {:g} 50 nopulse'.format(el_rx[3], el_rx[0], el_rx[1], el_rx[2]))
+
+# --- Probes (same fixed positions/order as vivaldi_v3_phase6_absorber_
+# sweep.in) - rx1 = rx_back, rx2 = rx_front, rx3 = rx_rxport ---------------
+x_c = el_tx[0]
+rx_back_z = rnd(z_absorber_front + max_absorber + back_margin / 2)
+rx_front_z = rnd(z_tip - gap_tip_to_soil / 2)
+print('#rx: {:g} {:g} {:g} rx_back Ex'.format(x_c, y_tx, rx_back_z))
+print('#rx: {:g} {:g} {:g} rx_front Ex'.format(x_c, y_tx, rx_front_z))
+print('#rx: {:g} {:g} {:g} rx_rxport Ex'.format(el_rx[0], el_rx[1], el_rx[2]))
+
+# --- Geometry view for ParaView (first run only) -----------------------------
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

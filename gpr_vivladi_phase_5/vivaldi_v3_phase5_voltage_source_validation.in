@@ -1,0 +1,140 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase5_voltage_source_validation'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# VALIDATION FILE - not part of the Phase 5 sweep itself.
+#
+# Purpose: confirm that swapping transmission_line -> voltage_source+rx for
+# the passive (coupled) port gives an equivalent coupled-field measurement,
+# before trusting vivaldi_v3_phase5_spacing_sweep.in and
+# vivaldi_v3_phase5_isolation_wall.in's full sweeps to the GPU-compatible
+# voltage_source method.
+#
+# Single spacing (0.10m), SMALL domain (not Phase4-matched - that's
+# deliberate here, this only tests source-model equivalence, not production
+# results), 2 runs:
+#   current_model_run=1: el1 transmission_line 'mypulse', el2
+#     transmission_line 'nopulse' (the ORIGINAL method) + an rx colocated
+#     with el2's feed for direct comparison.
+#   current_model_run=2: el1 voltage_source 'mypulse', el2 voltage_source
+#     'nopulse' (the NEW method) + the same rx.
+#
+# Compare rx1/Ex between the two runs (and against run1's tl2 Vtotal/dl) -
+# if they match closely, the swap is validated for the full sweep.
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+spacing = 0.10
+
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+pml = pml_cells * dl
+
+domain_x = round((board_w + 2 * pad_xy) / dl) * dl
+domain_y = round((spacing + 2 * pad_xy) / dl) * dl
+soil_depth = 0.10
+domain_z = round((pml + board_l + soil_depth + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 15e-9')
+
+x_target = pad_xy + bw2
+y_mid = domain_y / 2
+y1 = rnd(y_mid - spacing / 2)
+y2 = rnd(y_mid + spacing / 2)
+
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+z_feed = domain_z - pml
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip)
+
+print('#material: 6 0.01 1 0 soil')
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+el1 = build_H(x_target, y1, z_feed)
+el2 = build_H(x_target, y2, z_feed)
+
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#waveform: gaussian 0 1.8e9 nopulse')
+
+if current_model_run == 1:
+    print('#transmission_line: {} {:g} {:g} {:g} 50 mypulse'.format(el1[3], el1[0], el1[1], el1[2]))
+    print('#transmission_line: {} {:g} {:g} {:g} 50 nopulse'.format(el2[3], el2[0], el2[1], el2[2]))
+else:
+    print('#voltage_source: {} {:g} {:g} {:g} 50 mypulse'.format(el1[3], el1[0], el1[1], el1[2]))
+    print('#voltage_source: {} {:g} {:g} {:g} 50 nopulse'.format(el2[3], el2[0], el2[1], el2[2]))
+
+print('#rx: {:g} {:g} {:g}'.format(el2[0], el2[1], el2[2]))
+
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:

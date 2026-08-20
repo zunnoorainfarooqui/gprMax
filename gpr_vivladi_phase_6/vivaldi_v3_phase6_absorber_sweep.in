@@ -1,0 +1,257 @@
+#python:
+
+import numpy as np
+from gprMax.input_cmd_funcs import *
+
+title = 'vivaldi_v3_phase6_absorber_sweep'
+print('#title: {}'.format(title))
+
+# ---------------------------------------------------------------------------
+# PHASE 6a - Absorber Thickness Sweep (back-lobe suppression).
+#
+# Goal: suppress back-lobe radiation / internal reflections within the
+# enclosure, feeding into the enclosure spec. This file covers spec items
+# 1-4 (candidate absorber thicknesses) PLUS an explicit no-absorber BASELINE
+# (added - the spec's "compare back-lobe level / isolation improvement"
+# needs a reference case, which wasn't separately listed in the table).
+#
+# Companion file vivaldi_v3_phase6_reflector_and_final.in covers spec items
+# 5-7 (best-thickness + reflector + final enclosure validation) - split into
+# two files because item 5 ("best absorber thickness") is only known AFTER
+# this file's results are analysed.
+#
+# UPDATE (per explicit request): now a genuine TWO-ELEMENT Tx/Rx pair
+# (not a single element + point probes only), and the domain is FIXED to
+# match Phase 4 and Phase 5 exactly (250x577x495 cells, 0.50x1.154x0.99m) -
+# the domain_x/domain_y formulas, and the depth_nominal/mine_height/
+# soil_below_buffer terms feeding domain_z, are copied VERBATIM from those
+# phases (same variable names/order) purely to reproduce their exact
+# floating-point-rounded cell counts, not because Phase 6 has a target or a
+# B-scan. tx_rx_sep positions the two elements along Y (same "stacked
+# pages" orientation as every phase since the Phase 5 fix); scan_range is
+# unused for scanning here (single fixed position, no B-scan) and is only
+# present to reproduce Phase 4/5's domain_y number.
+#
+# Both elements are IDENTICAL vivaldi_v3_final H-pol antennas (build_H,
+# verbatim), sharing the same X centreline and the same Z depth (only Y
+# differs) - a real product would build both elements with the same back-
+# cavity/housing, so the absorber/reflector/enclosure geometry below
+# (which spans the FULL domain_x/domain_y) sits behind BOTH elements
+# automatically, without needing to duplicate it per element.
+#   - Tx (el_tx): driven, #voltage_source 'mypulse'.
+#   - Rx (el_rx): passive, #voltage_source 'nopulse' (zero amplitude, same
+#     50-ohm termination) + an #rx at its own feed cell - this is the
+#     GPU-compatible port model validated in Phase 5 (voltage_source+rx
+#     reproduces transmission_line's coupled response, correlation 0.986).
+#     Rx's own received signal is the most physically meaningful "does
+#     back-cavity treatment change what actually reaches the receiver"
+#     metric - including any internal-reflection energy that bounces off
+#     the back cavity/enclosure and re-couples into Rx (directly relevant
+#     to this phase's "internal reflections within the enclosure" goal).
+#
+# Two extra point-probes are kept from the original design as complementary,
+# cheaper diagnostics: rx_back (behind the elements, in the always-air
+# back_margin gap - direct measure of raw back-lobe leakage) and rx_front
+# (between Tx's aperture and the soil surface - checks whether back-cavity
+# changes affect forward/toward-target radiation, independent of Rx's own
+# antenna pattern).
+#
+# COST NOTE: matching Phase 4/5's domain increases the cell count from the
+# original Phase 6 design's ~7.8M cells to ~71M cells (9x) - still
+# GPU-compatible (voltage_source only), but budget accordingly if running
+# without a GPU.
+#
+# GEOMETRY - antenna orientation recap: build_H's z_top parameter is the
+# antenna's FEED/back face; the taper flares out to the aperture (mouth) at
+# z_top-board_l, which radiates toward the soil below. So "back-lobe" means
+# radiation in the +Z direction, back past the feed.
+#
+# FIXED BACK-CAVITY BUDGET (identical in both phase6 files, so every run
+# across both files - baseline through final - shares the exact same
+# domain size AND the exact same antenna position/z_feed; only what
+# MATERIAL fills the reserved cavity varies per run):
+#   back_standoff (air, antenna back face to absorber front) : 0.010 m
+#   max_absorber (largest candidate thickness tested)        : 0.050 m
+#   reflector_thickness (1-cell PEC sheet, flush behind absorber's
+#     max extent + back_margin clearance)                    : 0.002 m
+#   back_margin (always-air clearance, also holds the rx_back probe)
+#                                                              : 0.020 m
+#   enclosure_wall_thickness (1-cell PEC sheet, only drawn in the
+#     final combined run)                                     : 0.002 m
+#   TOTAL back-cavity reserved depth                          : 0.084 m
+# This is carved out of Phase 4/5's own domain_z budget (by pulling z_feed
+# back_cavity_total further from the top PML than Phase 4/5 placed it,
+# leaving a correspondingly shallower soil layer) rather than being added
+# on top - that's how the domain stays bit-identical to Phase 4/5 while
+# still fitting the back cavity. A thinner absorber in a given run simply
+# leaves more of its own slot as air - the reflector/enclosure-wall
+# reference planes and z_feed itself never move between runs.
+#
+# Absorber material reused from Phase 5 (eps_r=1.5, sigma=1.0 S/m) - still
+# an ASSUMED generic RF-absorber-like value, not a validated datasheet spec.
+#
+# Same non-negotiable touching-feed constraint as every previous phase.
+# ---------------------------------------------------------------------------
+
+dl = 0.002
+
+# --- vivaldi_v3_final antenna parameters (unchanged from every prior phase) -
+board_w     = 0.36
+board_l     = 0.60
+head_len    = 0.036
+chamfer     = 0.010
+pad_size    = 0.019
+pad_gap     = 0.003
+edge_margin = 0.004
+k_inner     = 3.0
+feed_offset = 0.008
+slot_w      = dl
+
+pec = 'pec'
+fs = 'free_space'
+
+def rnd(v):
+    return round(v / dl) * dl
+
+def half_shift(v):
+    """Shift an arbitrary target coordinate to the nearest HALF-cell grid
+    point - the vivaldi_v2/v3 touching-feed fix."""
+    return (round(v / dl - 0.5) + 0.5) * dl
+
+bw2 = board_w / 2
+
+# --- Scenarios: run 1 = baseline (no absorber), runs 2-5 = 4 candidate
+# thicknesses -----------------------------------------------------------------
+absorber_thicknesses = [0.0, 0.01, 0.02, 0.03, 0.05]
+absorber_thickness = absorber_thicknesses[current_model_run - 1]
+
+# --- Domain, FIXED to match vivaldi_v3_phase4_bscan.in / phase5 exactly
+# (250x577x495 cells) - formulas/terms copied verbatim, see header. --------
+buffer = 0.05
+pml_cells = 10
+pad_xy = buffer + pml_cells * dl
+pml = pml_cells * dl
+
+tx_rx_sep = 0.315
+scan_range = 0.35   # reused only to reproduce Phase 4/5's domain_y formula exactly
+gap_tip_to_soil = 0.01
+depth_nominal = 0.28   # reused only to reproduce Phase 4/5's domain_z formula exactly
+mine_height = 0.04     # reused only to reproduce Phase 4/5's domain_z formula exactly
+soil_below_buffer = 0.02   # reused only to reproduce Phase 4/5's domain_z formula exactly
+
+domain_x = round((board_w + 2 * pad_xy) / dl) * dl
+domain_y = round((tx_rx_sep + 2 * scan_range + 2 * pad_xy) / dl) * dl
+domain_z = round((pml + board_l + gap_tip_to_soil + depth_nominal
+                   + mine_height + soil_below_buffer + pml) / dl) * dl
+
+print('#domain: {:g} {:g} {:g}'.format(domain_x, domain_y, domain_z))
+print('#dx_dy_dz: {:g} {:g} {:g}'.format(dl, dl, dl))
+print('#time_window: 25e-9')
+
+# Fixed back-cavity budget - see header. Must stay IDENTICAL in
+# vivaldi_v3_phase6_reflector_and_final.in.
+back_standoff = 0.01
+max_absorber = 0.05
+reflector_thickness = dl
+back_margin = 0.02
+enclosure_wall_thickness = dl
+back_cavity_total = round((back_standoff + max_absorber + reflector_thickness
+                            + back_margin + enclosure_wall_thickness) / dl) * dl
+
+x_target = pad_xy + bw2
+y_mid = domain_y / 2
+y_tx = rnd(y_mid - tx_rx_sep / 2)
+y_rx = rnd(y_mid + tx_rx_sep / 2)
+
+# --- H-polarised element builder (verbatim from vivaldi_v3_phase3/4/5) -----
+def build_H(x_target, y_pos, z_top):
+    x_c = half_shift(x_target)
+    ys, yf = y_pos, y_pos + dl
+    z_slot_top = rnd(z_top - head_len)
+    z_bot = rnd(z_top - board_l)
+
+    box(rnd(x_c - bw2), ys, z_slot_top, rnd(x_c + bw2), yf, z_top, pec)
+
+    triangle(rnd(x_c - bw2), y_pos, z_top,
+              rnd(x_c - bw2 + chamfer), y_pos, z_top,
+              rnd(x_c - bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+    triangle(rnd(x_c + bw2), y_pos, z_top,
+              rnd(x_c + bw2 - chamfer), y_pos, z_top,
+              rnd(x_c + bw2), y_pos, z_top - rnd(chamfer), 0, fs)
+
+    pad_hw = pad_size / 2
+    pad_z1 = rnd(z_top - pad_gap)
+    pad_z0 = rnd(pad_z1 - pad_size)
+    box(rnd(x_c - pad_hw), ys, pad_z0, rnd(x_c + pad_hw), yf, pad_z1, fs)
+
+    slot_hw = slot_w / 2
+    box(rnd(x_c - slot_hw), ys, z_slot_top, rnd(x_c + slot_hw), yf, pad_z0, fs)
+
+    taper_len = z_slot_top - z_bot
+    n_rows = int(taper_len / dl)
+    inner_hw_max = bw2 - edge_margin
+
+    for i in range(n_rows):
+        z0_ = z_slot_top - (i + 1) * dl
+        z1_ = z0_ + dl
+        s = (i * dl) / taper_len
+        inner_hw = slot_hw + (inner_hw_max - slot_hw) * (np.exp(k_inner * s) - 1) / (np.exp(k_inner) - 1)
+        if bw2 > inner_hw + dl:
+            box(rnd(x_c - bw2), ys, z0_, rnd(x_c - inner_hw), yf, z1_, pec)
+            box(rnd(x_c + inner_hw), ys, z0_, rnd(x_c + bw2), yf, z1_, pec)
+
+    feed_z = rnd(pad_z0 - feed_offset)
+    assert feed_z > z_slot_top, 'feed_offset extends into the taper - would not be a touching gap'
+    return (x_c, y_pos, feed_z, 'x')
+
+# --- Fixed z-reference stack (identical across every run in both phase6
+# files). domain_z here is bit-identical to Phase 4/5's; z_feed is pulled
+# back_cavity_total further from the top PML than Phase 4/5 placed it. -----
+z_A = domain_z - pml                              # inner boundary before back PML
+z_wall_front = rnd(z_A - enclosure_wall_thickness)   # enclosure back wall slot [z_wall_front, z_A]
+z_reflector_back = z_wall_front
+z_reflector_front = rnd(z_reflector_back - reflector_thickness)   # reflector slot
+z_feed = rnd(z_A - back_cavity_total)             # antenna back face - FIXED regardless of absorber thickness
+z_absorber_front = rnd(z_feed + back_standoff)    # absorber slot starts here, extends by absorber_thickness (this run)
+z_tip = rnd(z_feed - board_l)
+z_surface = rnd(z_tip - gap_tip_to_soil)
+
+# --- Lossy half-space (project baseline moist soil) --------------------------
+print('#material: 6 0.01 1 0 soil')
+print('#material: 1.5 1.0 1 0 absorber')   # ASSUMED generic RF-absorber-like values
+box(0, 0, 0, domain_x, domain_y, z_surface, 'soil')
+
+# --- Tx/Rx pair ---------------------------------------------------------
+el_tx = build_H(x_target, y_tx, z_feed)   # driven
+el_rx = build_H(x_target, y_rx, z_feed)   # passive - its own #rx is the received signal
+
+# --- Absorber (this run's thickness; skipped entirely for the baseline run;
+# spans the FULL domain_x/domain_y so it sits behind both Tx and Rx) --------
+if absorber_thickness > 0:
+    z_absorber_back = rnd(z_absorber_front + absorber_thickness)
+    box(0, 0, z_absorber_front, domain_x, domain_y, z_absorber_back, 'absorber')
+
+# --- No reflector, no enclosure wall in this file (isolates the pure
+# absorber-thickness effect) - see vivaldi_v3_phase6_reflector_and_final.in.
+
+# --- Sources ------------------------------------------------------------------
+print('#waveform: gaussian 1 1.8e9 mypulse')
+print('#waveform: gaussian 0 1.8e9 nopulse')
+print('#voltage_source: {} {:g} {:g} {:g} 50 mypulse'.format(el_tx[3], el_tx[0], el_tx[1], el_tx[2]))
+print('#voltage_source: {} {:g} {:g} {:g} 50 nopulse'.format(el_rx[3], el_rx[0], el_rx[1], el_rx[2]))
+
+# --- Probes. Definition order fixes output group naming:
+# rx1 = rx_back, rx2 = rx_front, rx3 = rx_rxport (Rx antenna's own received
+# signal, at its own feed cell). --------------------------------------------
+x_c = el_tx[0]
+rx_back_z = rnd(z_absorber_front + max_absorber + back_margin / 2)   # always in the air back_margin gap
+rx_front_z = rnd(z_tip - gap_tip_to_soil / 2)                        # midway between Tx's aperture and soil surface
+print('#rx: {:g} {:g} {:g} rx_back Ex'.format(x_c, y_tx, rx_back_z))
+print('#rx: {:g} {:g} {:g} rx_front Ex'.format(x_c, y_tx, rx_front_z))
+print('#rx: {:g} {:g} {:g} rx_rxport Ex'.format(el_rx[0], el_rx[1], el_rx[2]))
+
+# --- Geometry view for ParaView (first run only) -----------------------------
+if current_model_run == 1:
+    geometry_view(0, 0, 0, domain_x, domain_y, domain_z, dl, dl, dl, title + '_geom', type='n')
+
+#end_python:
